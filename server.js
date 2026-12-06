@@ -1,6 +1,7 @@
 const express = require('express');
 const http = require('http');
 const path = require('path');
+const crypto = require('crypto');
 const { Server } = require('socket.io');
 
 const MIN = 1.0, MAX = 999.999;
@@ -25,16 +26,20 @@ function leave(socket) {
 }
 
 io.on('connection', (socket) => {
-  socket.on('join', (freq, cb) => {
+  // join(freq) ya join({ freq, pin }): PIN wala channel sirf usi PIN wale sun sakte hain
+  socket.on('join', (arg, cb) => {
     if (typeof cb !== 'function') cb = null;
+    const { freq, pin } = arg && typeof arg === 'object' ? arg : { freq: arg };
     const f = Math.round(parseFloat(freq) * 1000) / 1000;
     if (!(f >= MIN && f <= MAX)) return cb && cb({ error: `Frequency ${MIN.toFixed(3)}-${MAX.toFixed(3)} ke beech honi chahiye` });
+    const key = typeof pin === 'string' ? pin.trim() : '';
+    if (key.length > 64) return cb && cb({ error: 'PIN bahut lamba hai (max 64)' });
     leave(socket);
-    const room = 'freq-' + f.toFixed(3);
+    const room = 'freq-' + f.toFixed(3) + (key ? '-' + crypto.createHash('sha256').update(key).digest('hex').slice(0, 24) : '');
     const peers = [...(io.sockets.adapter.rooms.get(room) || [])];
     socket.join(room);
     socket.data.room = room;
-    cb && cb({ freq: f.toFixed(3), peers, count: peers.length + 1, speaker: speakers[room] || null });
+    cb && cb({ freq: f.toFixed(3), private: !!key, peers, count: peers.length + 1, speaker: speakers[room] || null });
     socket.to(room).emit('peer-joined', socket.id);
   });
 

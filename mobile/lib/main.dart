@@ -3,18 +3,22 @@ import 'dart:convert' show utf8;
 import 'dart:io' show HttpClient, SocketException;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
+import 'lan_server.dart';
 import 'updater.dart';
 
 // Optional build-time default (--dart-define=SERVER_URL=...); app ke "Server URL" field se badla ja sakta hai
 const defaultServerUrl = String.fromEnvironment('SERVER_URL');
 // Frequency 3 decimal tak (1 unit = 0.001 MHz)
 const minFreq = 1000, maxFreq = 999999;
+// Native side (MainActivity): volume / headset / Bluetooth button se PTT
+const pttChannel = MethodChannel('walkie/ptt');
 
 void main() {
   FlutterForegroundTask.initCommunicationPort();
@@ -37,6 +41,11 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
   bool _wantJoin = false;
   io.Socket get socket => _socket!;
   final urlCtrl = TextEditingController(text: defaultServerUrl);
+  final pinCtrl = TextEditingController();
+  final lan = LanServer();
+  String? lanInfo; // offline host ka address, doosre phone ise daalenge
+  bool hwPtt = true; // volume / headset button se bolna
+  bool _pttHeld = false; // button abhi daba hai ya nahi (server ack aane tak)
   MediaStream? stream;
   final Map<String, RTCPeerConnection> pcs = {};
   final Map<String, List<RTCIceCandidate>> pendingIce = {};
@@ -57,7 +66,19 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => checkForUpdate(context));
     _initForegroundService();
+    pttChannel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'down':
+          _pttDown();
+        case 'up':
+          _pttUp();
+        case 'toggle': // Bluetooth / headset button: ek baar dabao = shuru, dobara = band
+          _pttHeld || talking ? _pttUp() : _pttDown();
+      }
+    });
     SharedPreferences.getInstance().then((p) {
+      hwPtt = p.getBool('hw_ptt') ?? true;
+      pinCtrl.text = p.getString('pin') ?? '';
       final u = p.getString('server_url');
       if (u != null) urlCtrl.text = u;
       // Free servers sleep when idle; connecting early wakes them up
@@ -138,6 +159,9 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
     });
     sock.on('disconnect', (_) {
       if (!mounted) return;
+      _pttHeld = false;
+      _syncHwPtt(false);
+      stream?.getAudioTracks().first.enabled = false; // connection toota to mic band
       setState(() {
         joined = false;
         talking = false;
@@ -154,14 +178,19 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
       _dropPeer(id);
       if (mounted) setState(() => count = count > 1 ? count - 1 : 1);
     });
-    sock.on('peer-joined', (_) => setState(() => count++));
-    sock.on('speaker', (id) => setState(() {
+    sock.on('peer-joined', (_) {
+      if (mounted) setState(() => count++);
+    });
+    sock.on('speaker', (id) {
+      if (!mounted) return;
+      setState(() {
           status = id == null
               ? 'Channel free'
               : id == sock.id
                   ? 'You are talking...'
                   : 'Someone is talking...';
-        }));
+      });
+    });
     // Initial connection can fail while the server is waking up, so keep retrying
     _retry = Timer.periodic(const Duration(seconds: 5), (_) {
       if (!sock.connected) sock.connect();
@@ -267,8 +296,9 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
       return;
     }
     final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('pin', pinCtrl.text.trim());
     // Only remember a custom URL, so a new built-in default reaches users after an update
-    if (url == defaultServerUrl) {
+    if (url == defaultServerUrl || _isLocalHost(url)) {
       await prefs.remove('server_url');
     } else {
       await prefs.setString('server_url', url);
@@ -284,7 +314,8 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
 
   void _emitJoin() {
     pcs.keys.toList().forEach(_dropPeer);
-    socket.emitWithAck('join', _freqText, ack: (res) async {
+    socket.emitWithAck('join', {'freq': _freqText, 'pin': pinCtrl.text.trim()}, ack: (res) async {
+      if (!mounted) return;
       if (res['error'] != null) {
         _wantJoin = false;
         setState(() => status = res['error']);
@@ -294,8 +325,10 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
       setState(() {
         joined = true;
         count = res['count'];
-        status = 'Joined ${res['freq']} MHz';
+        status = 'Joined ${res['freq']} MHz${res['private'] == true ? ' (private)' : ''}'
+            '${res['speaker'] != null ? ' - Someone is talking...' : ''}';
       });
+      _syncHwPtt(true);
       for (final id in List<String>.from(res['peers'])) {
         final pc = await _peer(id);
         final offer = await pc.createOffer();
@@ -306,10 +339,18 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
   }
 
   void _pttDown() {
-    if (!joined || talking) return;
+    if (!joined || talking || _pttHeld) return;
+    _pttHeld = true;
     socket.emitWithAck('ptt-start', null, ack: (ok) {
+      if (!mounted) return;
       if (ok != true) {
+        _pttHeld = false;
         setState(() => status = 'Channel busy');
+        return;
+      }
+      // Button ack aane se pehle chhod diya gaya: channel turant chhod do
+      if (!_pttHeld) {
+        socket.emit('ptt-stop');
         return;
       }
       stream!.getAudioTracks().first.enabled = true;
@@ -318,10 +359,61 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
   }
 
   void _pttUp() {
+    _pttHeld = false;
     if (!talking) return;
     stream!.getAudioTracks().first.enabled = false;
     socket.emit('ptt-stop');
     setState(() => talking = false);
+  }
+
+  bool _isLocalHost(String url) => url.contains('://127.0.0.1:');
+
+  // Joined hone par hi volume button PTT banta hai, warna volume normal kaam kare
+  void _syncHwPtt(bool on) {
+    pttChannel.invokeMethod('setEnabled', on && hwPtt).catchError((_) {});
+  }
+
+  // Offline host: isi phone par server chalao (hotspot ya same Wi-Fi par doosre phone judenge)
+  Future<void> _toggleHost() async {
+    if (lan.running) {
+      await lan.stop();
+      pttChannel.invokeMethod('lanLock', false).catchError((_) {});
+      setState(() {
+        lanInfo = null;
+        status = 'Offline host band';
+      });
+      return;
+    }
+    try {
+      await lan.start();
+    } catch (e) {
+      setState(() => status = 'Offline server start nahi hua: $e');
+      return;
+    }
+    pttChannel.invokeMethod('lanLock', true).catchError((_) {});
+    final ips = await localAddresses();
+    urlCtrl.text = 'http://127.0.0.1:$lanPort';
+    setState(() {
+      lanInfo = ips.isEmpty
+          ? 'Pehle hotspot ya Wi-Fi on karein'
+          : 'Offline host chalu. Doosre phone isi hotspot/Wi-Fi se judkar "Offline join" dabayein '
+              'ya ye URL daalein:\n${ips.map((ip) => 'http://$ip:$lanPort').join('\n')}';
+    });
+    await _join();
+  }
+
+  // Offline join: same Wi-Fi / hotspot par host phone dhoondo
+  Future<void> _findHost() async {
+    setState(() => status = 'Offline host dhoond rahe hain...');
+    final url = await discoverLanServer();
+    if (!mounted) return;
+    if (url == null) {
+      setState(() => status = 'Koi offline host nahi mila. Host ke hotspot/Wi-Fi se judein, '
+          'ya host par dikh raha URL "Server URL" mein daalein.');
+      return;
+    }
+    urlCtrl.text = url;
+    await _join();
   }
 
   void _step(int d) => setState(() {
@@ -353,6 +445,7 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _closeSocket();
+    lan.stop();
     pcs.keys.toList().forEach(_dropPeer);
     stream?.dispose();
     FlutterForegroundTask.stopService();
@@ -396,7 +489,37 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
                     isDense: true),
               ),
             ),
-            const SizedBox(height: 12),
+            SizedBox(
+              width: 300,
+              child: TextField(
+                controller: pinCtrl,
+                obscureText: true,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(
+                    labelText: 'PIN (optional) - private channel',
+                    labelStyle: TextStyle(color: Colors.white70),
+                    isDense: true),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(alignment: WrapAlignment.center, spacing: 8, children: [
+              OutlinedButton(
+                onPressed: _toggleHost,
+                child: Text(lan.running ? 'Offline host band karo' : 'Offline host',
+                    style: const TextStyle(color: Colors.white)),
+              ),
+              OutlinedButton(
+                onPressed: lan.running ? null : _findHost,
+                child: const Text('Offline join', style: TextStyle(color: Colors.white)),
+              ),
+            ]),
+            if (lanInfo != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
+                child: SelectableText(lanInfo!,
+                    textAlign: TextAlign.center, style: const TextStyle(color: Colors.amberAccent, fontSize: 13)),
+              ),
+            const SizedBox(height: 4),
             Wrap(alignment: WrapAlignment.center, children: [
               for (final d in [-1000, -100, -1, 1, 100, 1000])
                 TextButton(
@@ -428,6 +551,20 @@ class _WalkieScreenState extends State<WalkieScreen> with WidgetsBindingObserver
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 24),
               child: Text(status, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white)),
+            ),
+            SizedBox(
+              width: 300,
+              child: SwitchListTile(
+                dense: true,
+                value: hwPtt,
+                onChanged: (v) async {
+                  setState(() => hwPtt = v);
+                  _syncHwPtt(joined);
+                  (await SharedPreferences.getInstance()).setBool('hw_ptt', v);
+                },
+                title: const Text('Volume / headset button se bolo',
+                    style: TextStyle(color: Colors.white70, fontSize: 14)),
+              ),
             ),
             TextButton(
               onPressed: () => checkForUpdate(context, silent: false),
