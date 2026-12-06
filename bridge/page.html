@@ -1,0 +1,184 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Walkie radio bridge</title></head>
+<body>
+<script src="/socket.io.min.js"></script>
+<script>
+// Bridge ka "dimaag": headless Chromium mein chalta hai, isliye WebRTC browser khud sambhalta hai.
+//  - Channel par koi bole  -> radio ka PTT dabao (radioPtt), awaaz sound card se radio ke mic mein
+//  - Radio se awaaz aaye   -> VOX se pakdo, channel par bolo (ptt-start)
+const C = window.CFG;
+const log = (...a) => window.bridgeLog(a.join(' '));
+const pcs = {};
+let stream, track, socket, joined = false;
+let txOpen = false, txPending = false, txStart = 0, lastLoud = 0, lockedOut = false;
+let radioKeyed = false, radioKeyTime = 0, unkeyTimer = null, speaker = null;
+const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }].concat(C.turn ? [C.turn] : []);
+
+async function pickDevice(kind, want) {
+  if (!want) return undefined;
+  const list = await navigator.mediaDevices.enumerateDevices();
+  const d = list.find((x) => x.kind === kind && x.label.toLowerCase().includes(want.toLowerCase()));
+  if (!d) log(`${kind} "${want}" nahi mila, default use ho raha hai. Mile: ` + list.filter((x) => x.kind === kind).map((x) => x.label).join(' | '));
+  return d && d.deviceId;
+}
+
+async function getMic() {
+  // Pehle permission, tabhi device labels milte hain
+  const first = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const id = await pickDevice('audioinput', C.inputDevice);
+  first.getTracks().forEach((t) => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: { deviceId: id ? { exact: id } : undefined, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+  });
+  track = stream.getAudioTracks()[0];
+  track.enabled = false;
+  log('input:', track.label);
+}
+
+// ---- radio PTT (channel -> radio) ----
+function keyRadio(on) {
+  clearTimeout(unkeyTimer);
+  if (on && !radioKeyed) {
+    radioKeyed = true; radioKeyTime = Date.now();
+    window.radioPtt(true);
+  } else if (!on && radioKeyed) {
+    // thoda tail, taaki aakhri shabd na kate
+    unkeyTimer = setTimeout(() => { radioKeyed = false; window.radioPtt(false); }, C.txTailMs);
+  }
+}
+
+// ---- WebRTC ----
+function makePeer(id) {
+  if (pcs[id]) return pcs[id];
+  const pc = new RTCPeerConnection({ iceServers });
+  pc.queue = Promise.resolve();
+  pc.pendingIce = [];
+  pcs[id] = pc;
+  pc.addTrack(track, stream);
+  pc.onicecandidate = (e) => e.candidate && socket.emit('signal', { to: id, data: { candidate: e.candidate } });
+  pc.ontrack = async (e) => {
+    let a = document.getElementById('a-' + id);
+    if (!a) { a = document.createElement('audio'); a.id = 'a-' + id; a.autoplay = true; document.body.appendChild(a); }
+    a.srcObject = e.streams[0];
+    if (C.outputId && a.setSinkId) { try { await a.setSinkId(C.outputId); } catch (err) { log('output device error', err.message); } }
+    log('audio aa raha hai:', id);
+  };
+  pc.onconnectionstatechange = () => log('peer', id, pc.connectionState);
+  return pc;
+}
+
+function dropPeer(id) {
+  pcs[id]?.close(); delete pcs[id];
+  document.getElementById('a-' + id)?.remove();
+}
+
+// Har peer ke signals ek-ek karke process hon (warna candidate offer se pehle lag jaata hai)
+function onSignal({ from, data }) {
+  const pc = makePeer(from);
+  pc.queue = pc.queue.then(async () => {
+    if (data.sdp) {
+      await pc.setRemoteDescription(data.sdp);
+      for (const c of pc.pendingIce.splice(0)) await pc.addIceCandidate(c).catch(() => {});
+      if (data.sdp.type === 'offer') {
+        await pc.setLocalDescription(await pc.createAnswer());
+        socket.emit('signal', { to: from, data: { sdp: pc.localDescription } });
+      }
+    } else if (data.candidate) {
+      if (!pc.remoteDescription) pc.pendingIce.push(data.candidate);
+      else await pc.addIceCandidate(data.candidate).catch(() => {});
+    }
+  }).catch((e) => log('signal error', e.message));
+}
+
+function join() {
+  Object.keys(pcs).forEach(dropPeer);
+  socket.emit('join', { freq: C.freq, pin: C.pin }, async (res) => {
+    if (res.error) { log('join error:', res.error); return; }
+    joined = true;
+    log(`joined ${res.freq} MHz${res.private ? ' (private)' : ''}, ${res.count} log`);
+    speaker = res.speaker;
+    if (speaker && speaker !== socket.id) keyRadio(true);
+    for (const id of res.peers) {
+      const pc = makePeer(id);
+      pc.queue = pc.queue.then(async () => {
+        await pc.setLocalDescription(await pc.createOffer());
+        socket.emit('signal', { to: id, data: { sdp: pc.localDescription } });
+      });
+    }
+  });
+}
+
+// ---- VOX (radio -> channel) ----
+function closeTx(reason) {
+  if (!txOpen) return;
+  txOpen = false; track.enabled = false;
+  socket.emit('ptt-stop');
+  log('radio -> channel band', reason);
+}
+
+function startVox() {
+  const ctx = new AudioContext();
+  const an = ctx.createAnalyser();
+  an.fftSize = 2048;
+  // Alag copy: channel wala track band (disabled) ho tab bhi VOX ko radio ki awaaz mile
+  const voxTrack = track.clone();
+  voxTrack.enabled = true; // clone band (disabled) haalat bhi copy karta hai
+  ctx.createMediaStreamSource(new MediaStream([voxTrack])).connect(an);
+  const buf = new Float32Array(an.fftSize);
+  let lastBusyTry = 0, lastLevelLog = 0;
+  setInterval(() => {
+    if (ctx.state !== 'running') ctx.resume();
+    an.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (const v of buf) sum += v * v;
+    const db = 10 * Math.log10(sum / buf.length + 1e-12);
+    const now = Date.now();
+    if (C.showLevel && now - lastLevelLog > 1000) { lastLevelLog = now; log(`level ${db.toFixed(1)} dBFS (threshold ${C.voxDb})`); }
+
+    // Radio khud transmit kar raha hai: apni hi awaaz wapas mat bhejo
+    if (radioKeyed) { if (txOpen) closeTx('(radio transmit)'); return; }
+    const loud = db > C.voxDb;
+    if (loud) lastLoud = now;
+    if (lockedOut) { if (now - lastLoud > C.voxHangMs) lockedOut = false; return; }
+
+    if (txOpen) {
+      if (now - lastLoud > C.voxHangMs) closeTx('(chup)');
+      else if (now - txStart > C.maxTxSec * 1000) { closeTx('(max time)'); lockedOut = true; }
+      return;
+    }
+    if (loud && joined && !txPending && (!speaker || speaker === socket.id) && now - lastBusyTry > 1000) {
+      txPending = true;
+      socket.emit('ptt-start', (ok) => {
+        txPending = false;
+        if (!ok) { lastBusyTry = Date.now(); return; }
+        txOpen = true; txStart = Date.now(); track.enabled = true;
+        log(`radio -> channel (${db.toFixed(1)} dBFS)`);
+      });
+    }
+  }, 50);
+}
+
+// Channel par koi bahut der se bol raha ho to bhi radio ko max time ke baad chhod do
+setInterval(() => {
+  if (radioKeyed && Date.now() - radioKeyTime > C.maxTxSec * 1000) { log('radio max TX time, PTT chhoda'); keyRadio(false); }
+}, 500);
+
+(async () => {
+  try { await getMic(); } catch (e) { log('mic error:', e.message); return; }
+  C.outputId = await pickDevice('audiooutput', C.outputDevice);
+  socket = io(C.server, { transports: ['websocket'] });
+  socket.on('connect', () => { log('server connected'); join(); });
+  socket.on('connect_error', (e) => log('connect error:', e.message));
+  socket.on('disconnect', (r) => { joined = false; closeTx('(disconnect)'); keyRadio(false); speaker = null; log('disconnected:', r); });
+  socket.on('signal', onSignal);
+  socket.on('peer-left', dropPeer);
+  socket.on('speaker', (id) => {
+    speaker = id;
+    keyRadio(!!id && id !== socket.id);
+  });
+  startVox();
+})();
+</script>
+</body>
+</html>

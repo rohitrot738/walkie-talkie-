@@ -28,6 +28,7 @@
     <input id="freq" type="number" min="1" max="999.999" step="0.001" value="146.500">
     <button class="step" id="up">+</button>
   </div>
+  <input id="pin" type="password" placeholder="PIN (optional, private channel)" autocomplete="off" style="width:100%;box-sizing:border-box;margin-bottom:10px">
   <button class="go" id="join" style="width:100%">Join Frequency</button>
   <div style="margin:20px 0"><button id="ptt" disabled>HOLD TO TALK</button></div>
   <div id="status"></div>
@@ -71,13 +72,14 @@ function leaveAll() { Object.keys(pcs).forEach(dropPeer); }
 async function join() {
   try { await getMic(); } catch { $('status').textContent = 'Mic permission chahiye (HTTPS/localhost)'; return; }
   leaveAll();
-  socket.emit('join', $('freq').value, async (res) => {
+  socket.emit('join', { freq: $('freq').value, pin: $('pin').value }, async (res) => {
     if (res.error) { $('status').textContent = res.error; return; }
     joined = true;
     $('disp').textContent = res.freq;
     $('info').textContent = res.count + ' on this frequency';
     $('ptt').disabled = false;
-    $('status').textContent = 'Joined ' + res.freq + ' MHz';
+    $('status').textContent = 'Joined ' + res.freq + ' MHz' + (res.private ? ' (private)' : '');
+    if (res.speaker) $('status').textContent += ' - Someone is talking...';
     for (const id of res.peers) {
       const pc = makePeer(id);
       await pc.setLocalDescription(await pc.createOffer());

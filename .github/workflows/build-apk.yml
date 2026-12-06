@@ -4,13 +4,16 @@ on:
   push:
     branches: [main]
     paths: ['mobile/**', '.github/workflows/build-apk.yml']
+  # PR par sirf build check hota hai, release publish nahi hoti
+  pull_request:
+    paths: ['mobile/**', '.github/workflows/build-apk.yml']
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-apk
+  group: build-apk-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -72,7 +75,7 @@ jobs:
           cat version.json
           "$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)" verify --print-certs walkie-talkie.apk | grep -i "SHA-256"
       - name: Publish release
-        if: env.KEYSTORE_BASE64 != ''
+        if: env.KEYSTORE_BASE64 != '' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -81,5 +84,5 @@ jobs:
             --title "Walkie Talkie build ${{ github.run_number }}" --notes "Auto-built. App khud update check karti hai." \
             --target "${{ github.sha }}"
       - name: Signing key missing
-        if: env.KEYSTORE_BASE64 == ''
+        if: env.KEYSTORE_BASE64 == '' && github.event_name != 'pull_request'
         run: echo "::warning::KEYSTORE_BASE64 / KEYSTORE_PASSWORD secrets set nahi hain, isliye release publish nahi hui."

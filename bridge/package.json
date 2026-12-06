@@ -1,0 +1,20 @@
+{
+  "name": "walkie-radio-bridge",
+  "version": "1.0.0",
+  "description": "Walkie app ke channel ko asli radio (ya kisi bhi sound card) se jodta hai",
+  "main": "bridge.js",
+  "private": true,
+  "scripts": {
+    "start": "node bridge.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0",
+    "socket.io-client": "^4.8.1"
+  },
+  "optionalDependencies": {
+    "serialport": "^12.0.0"
+  }
+}
